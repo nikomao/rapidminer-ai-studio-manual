@@ -722,5 +722,477 @@ renderDirectory();
 renderCase(0);
 
 </script>
+
+<style id="ux-enhance">
+/* ===== UX 增强：阅读进度、面包屑、搜索高亮、最近搜索、快捷键 ===== */
+.ux-progress{position:fixed;left:0;right:0;top:0;height:3px;z-index:80;pointer-events:none;opacity:0;transition:opacity .2s}
+.ux-progress.is-on{opacity:1}
+.ux-progress span{display:block;height:100%;transform-origin:0 50%;transform:scaleX(0);background:linear-gradient(90deg,#00e6ad,#00877a)}
+.ux-fab{position:fixed;right:22px;width:42px;height:42px;min-height:0;padding:0;border-radius:50%;border:1px solid #9dc2c6;background:#fff;color:#005f58;font-size:18px;font-weight:700;line-height:1;box-shadow:0 6px 20px #0825342e;z-index:70;display:grid;place-items:center}
+.ux-fab:hover{background:#e2f7f2;border-color:#00877a;color:#00443f}
+.ux-top{bottom:22px}
+.ux-help{bottom:74px;font-size:15px}
+mark.ux-hit{background:linear-gradient(180deg,transparent 46%,#8ff0d4 46%);color:inherit;padding:0 1px;border-radius:2px;font-weight:inherit}
+.crumb{gap:8px;overflow:hidden}
+.crumb a{color:#b6ced7;text-decoration:none;display:inline-block;max-width:20ch;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;border-bottom:1px solid transparent}
+.crumb a:first-child{max-width:none}
+.crumb a:hover{color:#8ff0d4;border-bottom-color:#8ff0d4}
+.crumb strong{display:inline-block;max-width:24ch;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+.crumb .ux-sep{opacity:.65}
+.ux-recent{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 0;font-size:12px;color:var(--soft)}
+.ux-recent-label{color:#4b6771;font-weight:650}
+.ux-recent-chip{border:1px solid #cbe0e2;background:#fff;color:#205452;padding:3px 9px;border-radius:2px;font-size:12px;min-height:0}
+.ux-recent-chip:hover{border-color:#00877a;background:#e6f8f3;color:#004d45}
+.ux-recent-clear{border:0;background:transparent;color:#5a737e;font-size:12px;text-decoration:underline;text-underline-offset:2px;min-height:0}
+.ux-keys{width:min(430px,calc(100% - 26px));max-height:none}
+.ux-keys-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px 10px;border-bottom:1px solid var(--line)}
+.ux-keys-head h2{margin:0;font-size:18px;letter-spacing:-.02em}
+.ux-keys-close{width:34px;height:34px;min-height:0;padding:0;font-size:18px}
+.ux-keys dl{margin:0;padding:13px 18px 6px;display:grid;grid-template-columns:auto 1fr;gap:8px 14px;font-size:13px}
+.ux-keys dt{margin:0}
+.ux-keys dd{margin:0;color:var(--mute);align-self:center}
+.ux-keys-note{margin:0;padding:10px 18px 16px;color:#4b6771;font-size:12px;line-height:1.7}
+.ux-keys-note b{color:#0b4f49}
+@media(max-width:760px){.ux-fab{right:14px;width:38px;height:38px}.ux-top{bottom:14px}.ux-help{bottom:60px}}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+/* 顶栏吸顶：让面包屑在长文档中始终可用 */
+@media(min-width:761px){
+  .topbar{position:sticky;top:0;z-index:30}
+  .topbar::after{content:'';position:absolute;inset:auto 0 -3px 0;height:3px;background:transparent}
+  html{scroll-padding-top:82px}
+}
+@media(max-width:760px){
+  .topbar{position:sticky;top:0;z-index:30}
+  html{scroll-padding-top:70px}
+}
+</style>
+<script id="ux-enhance-js">
+/* ===== UX 增强层：不修改原有逻辑，只做叠加 ===== */
+(function () {
+  'use strict';
+
+  var grid = document.getElementById('op-grid');
+  var crumb = document.querySelector('.crumb');
+  var search = document.getElementById('search');
+  var dialog = document.getElementById('operator-dialog');
+  if (!grid || !crumb || !search || !dialog) return;
+  if (typeof operators === 'undefined' || typeof showOperator !== 'function') return;
+
+  var STORE = 'rm-manual:recent';
+  var currentOp = null;
+  var activeSection = 'top';
+  var SECTIONS = [
+    { id: 'start', label: '快速上手' },
+    { id: 'operators', label: '操作符库' },
+    { id: 'cases', label: '场景实战' },
+    { id: 'troubleshoot', label: '常见问题' }
+  ];
+
+  function esc(text) {
+    return String(text).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
+  /* ---------- 阅读进度 + 回到顶部 + 帮助按钮 ---------- */
+  var progress = document.createElement('div');
+  progress.className = 'ux-progress';
+  var progressFill = document.createElement('span');
+  progress.appendChild(progressFill);
+  document.body.appendChild(progress);
+
+  var topBtn = document.createElement('button');
+  topBtn.type = 'button';
+  topBtn.className = 'ux-fab ux-top';
+  topBtn.setAttribute('aria-label', '回到页面顶部');
+  topBtn.textContent = '↑';
+  topBtn.hidden = true;
+  document.body.appendChild(topBtn);
+
+  var helpBtn = document.createElement('button');
+  helpBtn.type = 'button';
+  helpBtn.className = 'ux-fab ux-help';
+  helpBtn.setAttribute('aria-label', '查看键盘快捷键');
+  helpBtn.setAttribute('aria-haspopup', 'dialog');
+  helpBtn.textContent = '?';
+  document.body.appendChild(helpBtn);
+
+  topBtn.addEventListener('click', function () {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    var brand = document.querySelector('.brand');
+    if (brand) brand.focus({ preventScroll: true });
+  });
+
+  /* ---------- 最近搜索 ---------- */
+  var searchbox = document.querySelector('.searchbox');
+  var recent = document.createElement('div');
+  recent.className = 'ux-recent';
+  recent.hidden = true;
+  if (searchbox && searchbox.parentNode) searchbox.parentNode.insertBefore(recent, searchbox.nextSibling);
+
+  function readRecent() {
+    try {
+      var raw = window.localStorage.getItem(STORE);
+      var list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return [];
+      return list.filter(function (item) { return typeof item === 'string' && item; }).slice(0, 6);
+    } catch (err) { return []; }
+  }
+  function writeRecent(list) {
+    try { window.localStorage.setItem(STORE, JSON.stringify(list.slice(0, 6))); } catch (err) {}
+  }
+  function remember(query) {
+    var q = String(query || '').trim();
+    if (q.length < 2) return;
+    var list = readRecent().filter(function (item) { return item !== q; });
+    list.unshift(q);
+    writeRecent(list);
+    renderRecent();
+  }
+  function renderRecent() {
+    var list = readRecent();
+    var show = list.length > 0 && !search.value.trim();
+    recent.hidden = !show;
+    if (!show) { recent.innerHTML = ''; return; }
+    recent.innerHTML = '<span class="ux-recent-label">最近搜索</span>' +
+      list.map(function (q) {
+        return '<button type="button" class="ux-recent-chip" data-q="' + esc(q) + '">' + esc(q) + '</button>';
+      }).join('') +
+      '<button type="button" class="ux-recent-clear">清除记录</button>';
+  }
+  function applyQuery(q) {
+    search.value = q;
+    search.dispatchEvent(new Event('input'));
+    search.focus();
+  }
+  recent.addEventListener('click', function (event) {
+    var chip = event.target.closest('[data-q]');
+    if (chip) { applyQuery(chip.getAttribute('data-q')); return; }
+    if (event.target.closest('.ux-recent-clear')) { writeRecent([]); renderRecent(); search.focus(); }
+  });
+
+  /* ---------- 搜索命中高亮 ---------- */
+  function escRe(text) { return text.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'); }
+  function highlight() {
+    var q = search.value.trim();
+    if (!q) return;
+    var terms = q.split(/\s+/).filter(Boolean).map(escRe);
+    if (!terms.length) return;
+    var re = new RegExp('(' + terms.join('|') + ')', 'gi');
+    var cards = grid.querySelectorAll('.op-card');
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (card.getAttribute('data-ux-hl') === '1') continue;
+      card.setAttribute('data-ux-hl', '1');
+      ['op-title', 'op-cn', 'op-desc'].forEach(function (cls) {
+        var el = card.querySelector('.' + cls);
+        if (!el) return;
+        var text = el.textContent;
+        re.lastIndex = 0;
+        var out = '';
+        var last = 0;
+        var hit = false;
+        var m;
+        while ((m = re.exec(text)) !== null) {
+          if (!m[0].length) { re.lastIndex++; continue; }
+          out += esc(text.slice(last, m.index)) + '<mark class="ux-hit">' + esc(m[0]) + '</mark>';
+          last = m.index + m[0].length;
+          hit = true;
+        }
+        if (hit) el.innerHTML = out + esc(text.slice(last));
+      });
+    }
+  }
+  new MutationObserver(highlight).observe(grid, { childList: true });
+
+  /* ---------- 面包屑 ---------- */
+  function sectionLabel(id) {
+    for (var i = 0; i < SECTIONS.length; i++) if (SECTIONS[i].id === id) return SECTIONS[i].label;
+    return '中文手册';
+  }
+  function crumbHtml(parts) {
+    return parts.map(function (part, index) {
+      var last = index === parts.length - 1;
+      var label = esc(part.text);
+      if (last) return '<strong aria-current="page">' + label + '</strong>';
+      if (part.group) return '<a href="#operators" data-crumb-group="' + esc(part.group) + '">' + label + '</a>';
+      return '<a href="' + esc(part.href) + '">' + label + '</a>';
+    }).join('<span class="ux-sep" aria-hidden="true">/</span>');
+  }
+  function updateCrumb() {
+    var parts = [{ text: 'RapidMiner AI Studio', href: '#top' }];
+    if (currentOp && dialog.open) {
+      parts.push({ text: '操作符库', href: '#operators' });
+      var group = groups[currentOp.group];
+      if (group) parts.push({ text: group.name, group: currentOp.group });
+      parts.push({ text: currentOp.cn || currentOp.name });
+    } else {
+      var inLibrary = activeSection === 'operators' || activeGroup !== 'all';
+      parts.push({
+        text: inLibrary ? '操作符库' : (activeSection === 'top' ? '手册首页' : sectionLabel(activeSection)),
+        href: activeSection === 'top' ? '#top' : '#' + activeSection
+      });
+      if (inLibrary && activeGroup !== 'all' && groups[activeGroup]) {
+        parts.push({ text: groups[activeGroup].name, group: activeGroup });
+      }
+    }
+    crumb.setAttribute('role', 'navigation');
+    crumb.setAttribute('aria-label', '面包屑');
+    crumb.innerHTML = crumbHtml(parts);
+  }
+  crumb.addEventListener('click', function (event) {
+    var link = event.target.closest('a[data-crumb-group]');
+    if (!link) return;
+    event.preventDefault();
+    selectGroup(link.getAttribute('data-crumb-group'));
+    var section = document.getElementById('operators');
+    if (section) section.scrollIntoView({ block: 'start' });
+  });
+
+  /* ---------- 章节定位（侧栏高亮 + 面包屑） ---------- */
+  function updateSection() {
+    var line = Math.max(140, Math.min(360, window.innerHeight * 0.38));
+    var next = 'top';
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var el = document.getElementById(SECTIONS[i].id);
+      if (!el) continue;
+      var box = el.getBoundingClientRect();
+      if (box.top <= line && box.bottom > line) next = SECTIONS[i].id;
+    }
+    if (next === activeSection) return;
+    activeSection = next;
+    var links = document.querySelectorAll('.rail-link:not([data-side-group])');
+    for (var j = 0; j < links.length; j++) {
+      var href = (links[j].getAttribute('href') || '').replace('#', '');
+      var on = href === activeSection;
+      links[j].classList.toggle('active', on);
+      if (on) links[j].setAttribute('aria-current', 'true');
+      else links[j].removeAttribute('aria-current');
+    }
+    updateCrumb();
+  }
+
+  /* ---------- 滚动监听 ---------- */
+  var ticking = false;
+  function onScroll() {
+    if (ticking) return;
+    ticking = true;
+    window.requestAnimationFrame(function () {
+      ticking = false;
+      var doc = document.documentElement;
+      var y = window.pageYOffset || doc.scrollTop || 0;
+      var max = Math.max(1, doc.scrollHeight - window.innerHeight);
+      progressFill.style.transform = 'scaleX(' + Math.min(1, y / max).toFixed(4) + ')';
+      progress.classList.toggle('is-on', y > 6);
+      topBtn.hidden = y < 620;
+      updateSection();
+    });
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  /* ---------- 键盘操作 ---------- */
+  search.addEventListener('keydown', function (event) {
+    if (event.key === 'ArrowDown') {
+      var first = grid.querySelector('.op-card');
+      if (first) { event.preventDefault(); first.focus(); }
+    } else if (event.key === 'Enter' && search.value.trim()) {
+      remember(search.value);
+    }
+  });
+  grid.addEventListener('keydown', function (event) {
+    var cards = Array.prototype.slice.call(grid.querySelectorAll('.op-card'));
+    if (!cards.length) return;
+    var index = cards.indexOf(document.activeElement);
+    if (index < 0) return;
+    var next = null;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      var down = event.key === 'ArrowDown';
+      var rect = cards[index].getBoundingClientRect();
+      var best = Infinity;
+      cards.forEach(function (card, i) {
+        if (i === index) return;
+        var box = card.getBoundingClientRect();
+        var dy = down ? box.top - rect.top : rect.top - box.top;
+        if (dy <= rect.height / 2) return;
+        var score = dy * 1000 + Math.abs(box.left - rect.left);
+        if (score < best) { best = score; next = card; }
+      });
+      if (!next) next = down ? cards[cards.length - 1] : cards[0];
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      next = cards[index + (event.key === 'ArrowRight' ? 1 : -1)] || null;
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      next = event.key === 'Home' ? cards[0] : cards[cards.length - 1];
+    }
+    if (next) next.focus();
+  });
+  document.addEventListener('keydown', function (event) {
+    var target = event.target;
+    var tag = (target && target.tagName || '').toLowerCase();
+    var typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable);
+    if ((event.key === 'k' || event.key === 'K') && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      search.focus();
+      search.select();
+      return;
+    }
+    if (typing) {
+      if (event.key === 'Escape' && target === search && search.value) {
+        event.preventDefault();
+        search.value = '';
+        search.dispatchEvent(new Event('input'));
+      }
+      return;
+    }
+    if (event.key === '?' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      openKeys();
+    }
+  });
+
+  /* ---------- 分享链接：URL 状态同步 ---------- */
+  function syncUrl() {
+    try {
+      var url = new URL(window.location.href);
+      url.search = '';
+      var q = search.value.trim();
+      if (q) url.searchParams.set('q', q);
+      if (activeGroup !== 'all') url.searchParams.set('g', activeGroup);
+      var hash = url.hash;
+      if (dialog.open && currentOp) hash = '#op-' + currentOp.id;
+      else if (hash.indexOf('#op-') === 0) hash = '';
+      url.hash = hash;
+      window.history.replaceState(null, '', url.toString());
+    } catch (err) {}
+  }
+  var urlTimer = null;
+  function scheduleSync() {
+    window.clearTimeout(urlTimer);
+    urlTimer = window.setTimeout(syncUrl, 180);
+  }
+
+  var originalShow = window.showOperator;
+  window.showOperator = function (op) {
+    originalShow(op);
+    if (!op) return;
+    currentOp = op;
+    if (search.value.trim()) remember(search.value);
+    addCopyButton();
+    updateCrumb();
+    syncUrl();
+  };
+
+  function addCopyButton() {
+    var actions = dialog.querySelector('.modal-actions');
+    if (!actions || actions.querySelector('.ux-copy')) return;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn ux-copy';
+    button.textContent = '复制分享链接';
+    button.addEventListener('click', function () {
+      var link = window.location.href;
+      var label = function (ok) {
+        button.textContent = ok ? '已复制 ✓' : '请从地址栏复制';
+        window.setTimeout(function () { button.textContent = '复制分享链接'; }, 1800);
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(link).then(function () { label(true); }, function () { label(legacyCopy(link)); });
+      } else {
+        label(legacyCopy(link));
+      }
+    });
+    actions.appendChild(button);
+  }
+  function legacyCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-1000px';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+
+  dialog.addEventListener('close', function () {
+    currentOp = null;
+    updateCrumb();
+    if (window.location.hash.indexOf('#op-') === 0) {
+      try {
+        var url = new URL(window.location.href);
+        url.hash = '';
+        window.history.replaceState(null, '', url.toString());
+      } catch (err) {}
+    }
+  });
+
+  function openFromHash() {
+    var match = /^#op-(\d+)$/.exec(window.location.hash);
+    if (!match) return;
+    var op = byId.get(Number(match[1]));
+    if (op) window.showOperator(op);
+  }
+  window.addEventListener('hashchange', openFromHash);
+
+  search.addEventListener('input', function () { renderRecent(); scheduleSync(); });
+  document.getElementById('filters').addEventListener('click', function () { window.setTimeout(syncUrl, 0); });
+  document.getElementById('side-cats').addEventListener('click', function () { window.setTimeout(syncUrl, 0); });
+  document.getElementById('topic').addEventListener('change', syncUrl);
+  document.getElementById('detailed-only').addEventListener('change', syncUrl);
+  document.getElementById('previous').addEventListener('click', syncUrl);
+  document.getElementById('next').addEventListener('click', syncUrl);
+
+  /* ---------- 快捷键说明 ---------- */
+  var keysDialog = document.createElement('dialog');
+  keysDialog.className = 'ux-keys';
+  keysDialog.setAttribute('aria-labelledby', 'ux-keys-title');
+  var shortcuts = [
+    ['/', '聚焦搜索框'],
+    ['Ctrl / ⌘ + K', '聚焦搜索框'],
+    ['↑ ↓ ← →', '在搜索结果之间移动'],
+    ['Enter', '打开选中的操作符'],
+    ['Esc', '关闭弹窗或清空搜索'],
+    ['?', '打开本说明']
+  ];
+  keysDialog.innerHTML =
+    '<div class="ux-keys-head"><h2 id="ux-keys-title">键盘快捷键</h2>' +
+    '<button type="button" class="btn ux-keys-close" aria-label="关闭快捷键说明">×</button></div>' +
+    '<dl>' + shortcuts.map(function (item) {
+      return '<dt><kbd>' + esc(item[0]) + '</kbd></dt><dd>' + esc(item[1]) + '</dd>';
+    }).join('') + '</dl>' +
+    '<p class="ux-keys-note">地址栏会自动记录当前的搜索词、分类和打开的操作符，<b>复制地址即可分享</b>同一视图。</p>';
+  document.body.appendChild(keysDialog);
+  function openKeys() {
+    if (!keysDialog.open) keysDialog.showModal();
+  }
+
+  helpBtn.addEventListener('click', openKeys);
+  keysDialog.querySelector('.ux-keys-close').addEventListener('click', function () { keysDialog.close(); });
+  keysDialog.addEventListener('click', function (event) {
+    if (event.target === keysDialog) keysDialog.close();
+  });
+
+  /* ---------- 初始化：从 URL 恢复状态 ---------- */
+  (function restore() {
+    var params = new URLSearchParams(window.location.search);
+    var q = params.get('q');
+    var g = params.get('g');
+    if (q) search.value = q;
+    if (g && groups[g]) selectGroup(g);
+    else if (q) resetPage();
+    renderRecent();
+    highlight();
+    updateSection();
+    updateCrumb();
+    openFromHash();
+  })();
+})();
+
+</script>
 </body>
 </html>
